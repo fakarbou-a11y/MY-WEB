@@ -56,6 +56,7 @@ export function AdminDashboard({ onExit, onStorefrontUpdated }: AdminDashboardPr
   const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [emailInput, setEmailInput] = useState('');
+  const [bootstrapSecretInput, setBootstrapSecretInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
   const [totpInput, setTotpInput] = useState('');
@@ -204,6 +205,7 @@ export function AdminDashboard({ onExit, onStorefrontUpdated }: AdminDashboardPr
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         email: isSupabaseMode ? emailInput.trim() : undefined,
+        bootstrapSecret: isSupabaseMode ? bootstrapSecretInput.trim() : undefined,
         password: passwordInput,
       }),
     });
@@ -215,6 +217,7 @@ export function AdminDashboard({ onExit, onStorefrontUpdated }: AdminDashboardPr
     setToken(data.token);
     setPasswordInput('');
     setConfirmPasswordInput('');
+    setBootstrapSecretInput('');
   };
 
   const handleLogin = async (e: FormEvent) => {
@@ -388,10 +391,10 @@ export function AdminDashboard({ onExit, onStorefrontUpdated }: AdminDashboardPr
             <button
               type="button"
               onClick={onExit}
-              className="inline-flex items-center gap-1.5 text-xs uppercase tracking-wider text-[var(--rr-charcoal)]/70 hover:text-[var(--rr-charcoal)] cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs uppercase tracking-wider border border-[var(--rr-charcoal)]/20 bg-[var(--rr-ivory)] text-[var(--rr-charcoal)] hover:bg-[var(--rr-charcoal)] hover:text-[var(--rr-ivory)] transition-colors cursor-pointer"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
-              <span>Storefront</span>
+              <span>Return to Storefront</span>
             </button>
             <Lock className="w-4 h-4 text-[var(--rr-burgundy)]" />
           </div>
@@ -419,6 +422,18 @@ export function AdminDashboard({ onExit, onStorefrontUpdated }: AdminDashboardPr
                     placeholder="owner@reelandrelic.ma"
                     value={emailInput}
                     onChange={(e) => setEmailInput(e.target.value)}
+                    className="w-full px-3.5 py-2.5 text-sm bg-[var(--rr-ivory)] border border-[var(--rr-charcoal)]/20"
+                  />
+                </div>
+              )}
+              {isSupabaseMode && authStatus?.bootstrapRequiresSecret && (
+                <div>
+                  <label className="block text-xs font-medium mb-1">Bootstrap Secret</label>
+                  <input
+                    type="password"
+                    required
+                    value={bootstrapSecretInput}
+                    onChange={(e) => setBootstrapSecretInput(e.target.value)}
                     className="w-full px-3.5 py-2.5 text-sm bg-[var(--rr-ivory)] border border-[var(--rr-charcoal)]/20"
                   />
                 </div>
@@ -568,6 +583,13 @@ export function AdminDashboard({ onExit, onStorefrontUpdated }: AdminDashboardPr
                   Forgot password?
                 </button>
               )}
+              <button
+                type="button"
+                onClick={onExit}
+                className="w-full py-2.5 text-xs uppercase tracking-wider border border-[var(--rr-charcoal)]/20 text-[var(--rr-charcoal)]/80 hover:text-[var(--rr-charcoal)] hover:border-[var(--rr-charcoal)] transition-colors cursor-pointer"
+              >
+                Back to Public Storefront
+              </button>
             </form>
           )}
         </div>

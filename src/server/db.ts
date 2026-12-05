@@ -23,6 +23,7 @@ fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
 export const db = new DatabaseSync(DB_PATH);
 db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA busy_timeout = 5000;');
 db.exec('PRAGMA foreign_keys = ON;');
 
 export const DEFAULT_SETTINGS: StoreSettings = {
@@ -167,6 +168,11 @@ export function initDatabase(): void {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       email TEXT NOT NULL UNIQUE,
       language TEXT NOT NULL DEFAULT 'en',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS order_sequences (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
       created_at TEXT NOT NULL
     );
 

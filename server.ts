@@ -22,6 +22,7 @@ import {
   saveSettings,
 } from './src/server/db.ts';
 import {
+  isSupabaseBootstrapClaimConfigured,
   isSupabaseConfigured,
   sbAddNewsletterSubscriber,
   sbClaimFirstAdmin,
@@ -92,12 +93,19 @@ app.use('/uploads', (_err: unknown, _req: Request, res: Response, _next: NextFun
   res.status(404).json({ error: 'File not found' });
 });
 
-// Sliding-window rate limiter
+// Sliding-window rate limiter with periodic map pruning
 function createRateLimiter(maxRequests: number, windowMs: number) {
   const hits = new Map<string, number[]>();
   return (req: Request, res: Response, next: NextFunction) => {
     const key = req.ip || req.socket.remoteAddress || 'unknown';
     const now = Date.now();
+    if (hits.size > 5000) {
+      for (const [k, timestamps] of hits.entries()) {
+        if (!timestamps.some((ts) => now - ts < windowMs)) {
+          hits.delete(k);
+        }
+      }
+    }
     const recent = (hits.get(key) || []).filter((ts) => now - ts < windowMs);
     if (recent.length >= maxRequests) {
       res.status(429).json({ error: 'Too many requests. Please wait a moment and try again.' });
@@ -239,7 +247,18 @@ function sanitizeHexColor(value: unknown, fallback: string): string {
   return /^#[0-9a-fA-F]{6}$/.test(s) ? s.toUpperCase() : fallback;
 }
 
+function parsePositiveIntId(raw: unknown): number | null {
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n > 0 && n <= 2_147_483_647 ? n : null;
+}
+
+function cleanPlainString(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+}
+
 function isValidMoroccanPhone(phone: string): boolean {
+  if (phone.length > 30) return false;
   const cleaned = phone.replace(/[\s\-().]/g, '');
   return /^(?:\+212|00212|0)(?:5|6|7)\d{8}$/.test(cleaned);
 }
@@ -300,17 +319,22 @@ app.get('/api/storefront', async (_req: Request, res: Response) => {
     const collections = listCollections();
     const products = listProducts(true);
     res.json({ settings, categories, collections, products });
-  } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to load storefront.' });
+  } catch {
+    res.status(500).json({ error: 'Unable to load storefront.' });
   }
 });
 
 app.post('/api/discounts/validate', async (req: Request, res: Response) => {
   try {
-    const code = String(req.body?.code || '').trim().toUpperCase();
-    const subtotalMad = Math.max(0, Number(req.body?.subtotalMad) || 0);
-    if (!code) {
+    if (typeof req.body?.code !== 'string') {
       res.status(400).json({ error: 'Enter a promo code.' });
+      return;
+    }
+    const code = req.body.code.trim().toUpperCase();
+    const rawSubtotal = Number(req.body?.subtotalMad);
+    const subtotalMad = Number.isFinite(rawSubtotal) && rawSubtotal >= 0 && rawSubtotal <= 10_000_000 ? rawSubtotal : 0;
+    if (!code || code.length > 40 || !/^[A-Z0-9_-]{1,40}$/.test(code)) {
+      res.status(400).json({ error: 'Invalid promo code format.' });
       return;
     }
 
@@ -354,17 +378,22 @@ app.post('/api/discounts/validate', async (req: Request, res: Response) => {
 });
 
 app.post('/api/orders', orderLimiter, async (req: Request, res: Response) => {
-  const customerName = String(req.body?.customerName || '').trim();
-  const customerPhone = String(req.body?.customerPhone || '').trim();
-  const city = String(req.body?.city || '').trim();
-  const address = String(req.body?.address || '').trim();
-  const deliveryNotes = String(req.body?.deliveryNotes || '').trim().slice(0, 400);
-  const promoCode = String(req.body?.discountCode || '').trim().toUpperCase();
-  const idempotencyKey = String(req.body?.idempotencyKey || '').trim().slice(0, 100);
-  const requestedItems = Array.isArray(req.body?.items) ? req.body.items : [];
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    res.status(400).json({ error: 'Invalid order payload.' });
+    return;
+  }
+
+  const customerName = cleanPlainString(req.body.customerName);
+  const customerPhone = cleanPlainString(req.body.customerPhone);
+  const city = cleanPlainString(req.body.city);
+  const address = cleanPlainString(req.body.address);
+  const rawNotes = req.body.deliveryNotes === undefined ? '' : cleanPlainString(req.body.deliveryNotes);
+  const rawPromo = req.body.discountCode === undefined ? '' : cleanPlainString(req.body.discountCode).toUpperCase();
+  const rawIdem = req.body.idempotencyKey === undefined ? '' : cleanPlainString(req.body.idempotencyKey);
+  const requestedItems = Array.isArray(req.body.items) ? req.body.items : null;
 
   if (customerName.length < 2 || customerName.length > 100) {
-    res.status(400).json({ error: 'Please enter a valid full name.' });
+    res.status(400).json({ error: 'Full name must be between 2 and 100 characters.' });
     return;
   }
   if (!isValidMoroccanPhone(customerPhone)) {
@@ -374,25 +403,61 @@ app.post('/api/orders', orderLimiter, async (req: Request, res: Response) => {
     return;
   }
   if (city.length < 2 || city.length > 60) {
-    res.status(400).json({ error: 'Please select or enter a delivery city.' });
+    res.status(400).json({ error: 'City must be between 2 and 60 characters.' });
     return;
   }
   if (address.length < 6 || address.length > 260) {
-    res.status(400).json({ error: 'Please enter a complete delivery address.' });
+    res.status(400).json({ error: 'Delivery address must be between 6 and 260 characters.' });
     return;
   }
-  if (requestedItems.length === 0 || requestedItems.length > 25) {
-    res.status(400).json({ error: 'Your bag is empty.' });
+  if (typeof req.body.deliveryNotes === 'string' && rawNotes.length > 400) {
+    res.status(400).json({ error: 'Delivery notes cannot exceed 400 characters.' });
+    return;
+  }
+  const deliveryNotes = rawNotes.slice(0, 400);
+
+  if (rawPromo && (rawPromo.length > 40 || !/^[A-Z0-9_-]{1,40}$/.test(rawPromo))) {
+    res.status(400).json({ error: 'Invalid discount code format.' });
+    return;
+  }
+  const promoCode = rawPromo;
+
+  if (rawIdem && (rawIdem.length < 8 || rawIdem.length > 100 || !/^[A-Za-z0-9_-]+$/.test(rawIdem))) {
+    res.status(400).json({ error: 'Invalid checkout reference key.' });
+    return;
+  }
+  const idempotencyKey = rawIdem;
+
+  if (!requestedItems || requestedItems.length === 0 || requestedItems.length > 25) {
+    res.status(400).json({ error: 'Your bag must contain between 1 and 25 items.' });
     return;
   }
 
+  const normalizedItems: Array<{ productId: number; sizeLabel: string; quantity: number }> = [];
+  let totalUnits = 0;
   for (const rawItem of requestedItems) {
-    const productId = Number(rawItem?.productId);
-    const quantity = Math.floor(Number(rawItem?.quantity));
-    if (!Number.isInteger(productId) || !Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+      res.status(400).json({ error: 'Invalid item entry in bag.' });
+      return;
+    }
+    const productId = parsePositiveIntId((rawItem as Record<string, unknown>).productId);
+    const rawQty = Number((rawItem as Record<string, unknown>).quantity);
+    const sizeLabel = cleanPlainString((rawItem as Record<string, unknown>).sizeLabel);
+
+    if (!productId || !Number.isSafeInteger(rawQty) || rawQty < 1 || rawQty > 20) {
       res.status(400).json({ error: 'Invalid item quantity or product selection.' });
       return;
     }
+    if (sizeLabel.length < 1 || sizeLabel.length > 60) {
+      res.status(400).json({ error: 'A valid print size must be selected for each item.' });
+      return;
+    }
+    totalUnits += rawQty;
+    if (totalUnits > 50) {
+      res.status(400).json({ error: 'Maximum of 50 prints allowed per Cash on Delivery order.' });
+      return;
+    }
+    normalizedItems.push({ productId, sizeLabel, quantity: rawQty });
   }
 
   if (isSupabaseConfigured()) {
@@ -405,11 +470,7 @@ app.post('/api/orders', orderLimiter, async (req: Request, res: Response) => {
         address,
         deliveryNotes,
         discountCode: promoCode,
-        items: requestedItems.map((it: Record<string, unknown>) => ({
-          productId: Number(it.productId),
-          sizeLabel: String(it.sizeLabel || '').trim(),
-          quantity: Math.floor(Number(it.quantity)),
-        })),
+        items: normalizedItems,
       });
       res.status(201).json({ receipt });
       return;
@@ -421,6 +482,16 @@ app.post('/api/orders', orderLimiter, async (req: Request, res: Response) => {
         });
         return;
       }
+      if (msg.includes('INVALID_SIZE')) {
+        res.status(400).json({
+          error: 'Requested product size does not exist. Please re-select an available size.',
+        });
+        return;
+      }
+      if (msg.includes('INVALID_DISCOUNT')) {
+        res.status(400).json({ error: 'The promo code is invalid, expired, or does not meet the minimum order.' });
+        return;
+      }
       if (msg.includes('PRODUCT_UNAVAILABLE')) {
         res.status(400).json({ error: 'One or more selected works are no longer available.' });
         return;
@@ -430,32 +501,7 @@ app.post('/api/orders', orderLimiter, async (req: Request, res: Response) => {
     }
   }
 
-  // Local SQLite preview mode
-  if (idempotencyKey) {
-    const existing = db
-      .prepare('SELECT * FROM orders WHERE idempotency_key = ?')
-      .get(idempotencyKey) as Record<string, unknown> | undefined;
-    if (existing) {
-      res.status(200).json({
-        receipt: {
-          orderNumber: String(existing.order_number),
-          customerName: String(existing.customer_name),
-          city: String(existing.city),
-          items: JSON.parse(String(existing.items_json || '[]')),
-          subtotalMad: Number(existing.subtotal_mad),
-          discountCode: existing.discount_code ? String(existing.discount_code) : null,
-          discountMad: Number(existing.discount_mad),
-          deliveryFeeMad: Number(existing.delivery_fee_mad),
-          totalMad: Number(existing.total_mad),
-          paymentMethod: 'COD',
-          status: String(existing.status),
-          createdAt: String(existing.created_at),
-        },
-      });
-      return;
-    }
-  }
-
+  // Local SQLite preview mode (atomic transaction + sequence-backed order numbers)
   const settings = getSettings();
   const verifiedItems: OrderItem[] = [];
   let subtotalMad = 0;
@@ -463,29 +509,49 @@ app.post('/api/orders', orderLimiter, async (req: Request, res: Response) => {
   try {
     db.exec('BEGIN IMMEDIATE');
 
-    for (const rawItem of requestedItems) {
-      const productId = Number(rawItem?.productId);
-      const quantity = Math.floor(Number(rawItem?.quantity));
-      const sizeLabel = String(rawItem?.sizeLabel || '').trim();
+    if (idempotencyKey) {
+      const existing = db
+        .prepare('SELECT * FROM orders WHERE idempotency_key = ?')
+        .get(idempotencyKey) as Record<string, unknown> | undefined;
+      if (existing) {
+        db.exec('COMMIT');
+        res.status(200).json({
+          receipt: {
+            orderNumber: String(existing.order_number),
+            customerName: String(existing.customer_name),
+            city: String(existing.city),
+            items: JSON.parse(String(existing.items_json || '[]')),
+            subtotalMad: Number(existing.subtotal_mad),
+            discountCode: existing.discount_code ? String(existing.discount_code) : null,
+            discountMad: Number(existing.discount_mad),
+            deliveryFeeMad: Number(existing.delivery_fee_mad),
+            totalMad: Number(existing.total_mad),
+            paymentMethod: 'COD',
+            status: String(existing.status),
+            createdAt: String(existing.created_at),
+          },
+        });
+        return;
+      }
+    }
 
-      const product = getProductById(productId);
+    for (const item of normalizedItems) {
+      const product = getProductById(item.productId);
       if (!product || !product.isPublished) {
         throw new Error('PRODUCT_UNAVAILABLE');
       }
-      if (product.availability === 'sold_out' || product.stockCount < quantity) {
+      if (product.availability === 'sold_out' || product.stockCount < item.quantity) {
         throw new Error(`INSUFFICIENT_STOCK:${product.title}`);
       }
 
-      const selectedSize =
-        product.sizes.find((s) => s.label === sizeLabel) || product.sizes[0] || {
-          label: 'Standard',
-          dimensions: '30 × 40 cm',
-          priceDeltaMad: 0,
-          stock: product.stockCount,
-        };
+      // Strict size lookup: reject unknown sizes rather than falling back to defaults
+      const selectedSize = product.sizes.find((s) => s.label === item.sizeLabel);
+      if (!selectedSize) {
+        throw new Error('INVALID_SIZE');
+      }
 
       const unitPriceMad = Math.max(1, Math.round(product.priceMad + (selectedSize.priceDeltaMad || 0)));
-      subtotalMad += unitPriceMad * quantity;
+      subtotalMad += unitPriceMad * item.quantity;
 
       verifiedItems.push({
         productId: product.id,
@@ -493,18 +559,21 @@ app.post('/api/orders', orderLimiter, async (req: Request, res: Response) => {
         sizeLabel: selectedSize.label,
         dimensions: selectedSize.dimensions,
         unitPriceMad,
-        quantity,
+        quantity: item.quantity,
         image: product.images[0] || '/artworks/nocturne_35mm.svg',
       });
 
-      const nextStock = Math.max(0, product.stockCount - quantity);
+      const nextStock = product.stockCount - item.quantity;
       const nextAvailability = nextStock === 0 ? 'sold_out' : product.availability;
-      db.prepare('UPDATE products SET stock_count = ?, availability = ?, updated_at = ? WHERE id = ?').run(
-        nextStock,
-        nextAvailability,
-        new Date().toISOString(),
-        product.id
-      );
+      const stockUpdate = db
+        .prepare(
+          'UPDATE products SET stock_count = ?, availability = ?, updated_at = ? WHERE id = ? AND stock_count >= ?'
+        )
+        .run(nextStock, nextAvailability, new Date().toISOString(), product.id, item.quantity);
+
+      if (stockUpdate.changes === 0) {
+        throw new Error(`INSUFFICIENT_STOCK:${product.title}`);
+      }
     }
 
     let appliedDiscountCode: string | null = null;
@@ -514,28 +583,32 @@ app.post('/api/orders', orderLimiter, async (req: Request, res: Response) => {
         .prepare('SELECT * FROM discounts WHERE UPPER(code) = ? AND is_active = 1')
         .get(promoCode) as Record<string, unknown> | undefined;
       if (
-        disc &&
-        (!disc.expires_at || new Date(String(disc.expires_at)).getTime() >= Date.now()) &&
-        subtotalMad >= (Number(disc.min_order_mad) || 0)
+        !disc ||
+        (disc.expires_at && new Date(String(disc.expires_at)).getTime() < Date.now()) ||
+        subtotalMad < (Number(disc.min_order_mad) || 0)
       ) {
-        const val = Number(disc.value) || 0;
-        discountMad =
-          disc.type === 'percent'
-            ? Math.min(subtotalMad, Math.round((subtotalMad * val) / 100))
-            : Math.min(subtotalMad, Math.round(val));
-        appliedDiscountCode = String(disc.code);
-        db.prepare('UPDATE discounts SET usage_count = usage_count + 1 WHERE id = ?').run(Number(disc.id));
+        throw new Error('INVALID_DISCOUNT');
       }
+      const val = Number(disc.value) || 0;
+      discountMad =
+        disc.type === 'percent'
+          ? Math.min(subtotalMad, Math.round((subtotalMad * val) / 100))
+          : Math.min(subtotalMad, Math.round(val));
+      appliedDiscountCode = String(disc.code);
+      db.prepare('UPDATE discounts SET usage_count = usage_count + 1 WHERE id = ?').run(Number(disc.id));
     }
 
     const discountedSubtotal = Math.max(0, subtotalMad - discountMad);
     const deliveryFeeMad = calculateDeliveryFee(city, discountedSubtotal, settings);
     const totalMad = discountedSubtotal + deliveryFeeMad;
 
-    const year = new Date().getFullYear();
-    const rand = crypto.randomInt(1000, 9999);
-    const orderNumber = `RR-${year}-${rand}`;
+    // Collision-safe sequence-backed order number
     const createdAt = new Date().toISOString();
+    const seqRes = db.prepare('INSERT INTO order_sequences (created_at) VALUES (?)').run(createdAt);
+    const seqNum = 10000 + Number(seqRes.lastInsertRowid);
+    const year = new Date().getUTCFullYear();
+    const suffix = crypto.randomBytes(2).toString('hex').toUpperCase();
+    const orderNumber = `RR-${year}-${String(seqNum).padStart(5, '0')}-${suffix}`;
 
     db.prepare(`
       INSERT INTO orders (
@@ -589,6 +662,16 @@ app.post('/api/orders', orderLimiter, async (req: Request, res: Response) => {
       res.status(409).json({ error: `Not enough stock remaining for ${msg.split(':')[1]}.` });
       return;
     }
+    if (msg === 'INVALID_SIZE') {
+      res.status(400).json({
+        error: 'Requested product size does not exist. Please re-select an available size.',
+      });
+      return;
+    }
+    if (msg === 'INVALID_DISCOUNT') {
+      res.status(400).json({ error: 'The promo code is invalid, expired, or does not meet the minimum order.' });
+      return;
+    }
     if (msg === 'PRODUCT_UNAVAILABLE') {
       res.status(400).json({ error: 'One or more selected works are no longer available.' });
       return;
@@ -625,16 +708,18 @@ app.post('/api/newsletter', newsletterLimiter, async (req: Request, res: Respons
 app.get('/api/admin/auth/status', async (req: Request, res: Response) => {
   try {
     if (isSupabaseConfigured()) {
-      const [authenticated, needsClaim] = await Promise.all([
+      const [authenticated, dbEmpty] = await Promise.all([
         isAdminRequestAuthenticated(req),
         sbNeedsAdminClaim(),
       ]);
+      const bootstrapConfigured = isSupabaseBootstrapClaimConfigured();
       res.json({
         authenticated,
-        needsClaim,
+        needsClaim: dbEmpty && bootstrapConfigured,
         usesEnvPassword: false,
         totpEnabled: false,
         persistenceMode: 'supabase',
+        bootstrapRequiresSecret: bootstrapConfigured,
       });
       return;
     }
@@ -655,6 +740,7 @@ app.get('/api/admin/auth/status', async (req: Request, res: Response) => {
       usesEnvPassword,
       totpEnabled,
       persistenceMode: 'sqlite-preview',
+      bootstrapRequiresSecret: false,
     });
   } catch {
     res.status(500).json({ error: 'Unable to verify authentication status.' });
@@ -662,8 +748,14 @@ app.get('/api/admin/auth/status', async (req: Request, res: Response) => {
 });
 
 app.post('/api/admin/auth/claim', authLimiter, async (req: Request, res: Response) => {
-  const password = String(req.body?.password || '');
-  const email = String(req.body?.email || '').trim().toLowerCase();
+  if (typeof req.body?.password !== 'string') {
+    res.status(400).json({ error: 'Password is required.' });
+    return;
+  }
+  const password = req.body.password;
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const bootstrapSecret =
+    typeof req.body?.bootstrapSecret === 'string' ? req.body.bootstrapSecret.trim() : '';
 
   if (password.length < 8 || password.length > 128) {
     res.status(400).json({ error: 'Choose a strong password of at least 8 characters.' });
@@ -676,7 +768,7 @@ app.post('/api/admin/auth/claim', authLimiter, async (req: Request, res: Respons
       return;
     }
     try {
-      const token = await sbClaimFirstAdmin(email, password);
+      const token = await sbClaimFirstAdmin(email, password, bootstrapSecret);
       res.status(201).json({ token, totpEnabled: false });
       return;
     } catch (err) {
@@ -715,9 +807,13 @@ app.post('/api/admin/auth/claim', authLimiter, async (req: Request, res: Respons
 });
 
 app.post('/api/admin/auth/login', authLimiter, async (req: Request, res: Response) => {
-  const email = String(req.body?.email || '').trim().toLowerCase();
-  const password = String(req.body?.password || '');
-  const totpCode = String(req.body?.totpCode || '').trim();
+  if (typeof req.body?.password !== 'string') {
+    res.status(400).json({ error: 'Password is required.' });
+    return;
+  }
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = req.body.password;
+  const totpCode = typeof req.body?.totpCode === 'string' ? req.body.totpCode.trim() : '';
 
   if (isSupabaseConfigured()) {
     if (!email || !password) {
@@ -834,6 +930,9 @@ app.post('/api/admin/auth/password', requireAdmin, (req: Request, res: Response)
     hashPassword(newPassword),
     new Date().toISOString()
   );
+  // Invalidate prior active sessions except current bearer session
+  const currentHash = hashSessionToken(extractBearerToken(req));
+  db.prepare('DELETE FROM admin_sessions WHERE token_hash <> ?').run(currentHash);
   res.json({ ok: true });
 });
 
@@ -931,8 +1030,8 @@ app.get('/api/admin/dashboard', requireAdmin, async (_req: Request, res: Respons
       subscriberCount: subRow.cnt,
       totpEnabled: Boolean(authRow?.totp_enabled),
     });
-  } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Dashboard load error.' });
+  } catch {
+    res.status(500).json({ error: 'Dashboard load error.' });
   }
 });
 
@@ -968,8 +1067,8 @@ app.post(
       }
       fs.writeFileSync(resolvedPath, file.buffer);
       res.status(201).json({ url: `/uploads/${safeFilename}` });
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Upload failed.' });
+    } catch {
+      res.status(500).json({ error: 'Upload failed.' });
     }
   }
 );
@@ -1092,14 +1191,18 @@ app.post('/api/admin/products', requireAdmin, async (req: Request, res: Response
       );
 
     res.status(201).json({ product: getProductById(Number(result.lastInsertRowid)) });
-  } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create product.' });
+  } catch {
+    res.status(400).json({ error: 'Unable to create product.' });
   }
 });
 
 app.put('/api/admin/products/:id', requireAdmin, async (req: Request, res: Response) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid product ID.' });
+      return;
+    }
     const existing = isSupabaseConfigured() ? await sbGetProductById(id) : getProductById(id);
     if (!existing) {
       res.status(404).json({ error: 'Product not found.' });
@@ -1218,13 +1321,17 @@ app.put('/api/admin/products/:id', requireAdmin, async (req: Request, res: Respo
     );
 
     res.json({ product: getProductById(id) });
-  } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update product.' });
+  } catch {
+    res.status(400).json({ error: 'Unable to update product.' });
   }
 });
 
 app.delete('/api/admin/products/:id', requireAdmin, async (req: Request, res: Response) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid product ID.' });
+    return;
+  }
   if (isSupabaseConfigured()) {
     const deleted = await sbDeleteProduct(id);
     if (!deleted) {
@@ -1297,7 +1404,11 @@ app.post('/api/admin/categories', requireAdmin, async (req: Request, res: Respon
 });
 
 app.put('/api/admin/categories/:id', requireAdmin, async (req: Request, res: Response) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid category ID.' });
+    return;
+  }
   const b = req.body || {};
   if (isSupabaseConfigured()) {
     await sbUpdateCategory(id, {
@@ -1344,7 +1455,11 @@ app.put('/api/admin/categories/:id', requireAdmin, async (req: Request, res: Res
 });
 
 app.delete('/api/admin/categories/:id', requireAdmin, async (req: Request, res: Response) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid category ID.' });
+    return;
+  }
   if (isSupabaseConfigured()) {
     const { blockedCount } = await sbDeleteCategory(id);
     if (blockedCount > 0) {
@@ -1397,7 +1512,11 @@ app.post('/api/admin/collections', requireAdmin, async (req: Request, res: Respo
 });
 
 app.put('/api/admin/collections/:id', requireAdmin, async (req: Request, res: Response) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid collection ID.' });
+    return;
+  }
   const b = req.body || {};
   if (isSupabaseConfigured()) {
     await sbUpdateCollection(id, {
@@ -1433,7 +1552,11 @@ app.put('/api/admin/collections/:id', requireAdmin, async (req: Request, res: Re
 });
 
 app.delete('/api/admin/collections/:id', requireAdmin, async (req: Request, res: Response) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid collection ID.' });
+    return;
+  }
   if (isSupabaseConfigured()) {
     await sbDeleteCollection(id);
     res.json({ collections: await sbListCollections() });
@@ -1444,7 +1567,11 @@ app.delete('/api/admin/collections/:id', requireAdmin, async (req: Request, res:
 });
 
 app.put('/api/admin/orders/:id/status', requireAdmin, async (req: Request, res: Response) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid order ID.' });
+    return;
+  }
   const status = String(req.body?.status || '') as OrderStatus;
   const valid: OrderStatus[] = ['pending', 'confirmed', 'preparing', 'shipped', 'delivered', 'cancelled'];
   if (!valid.includes(status)) {
@@ -1510,7 +1637,11 @@ app.post('/api/admin/discounts', requireAdmin, async (req: Request, res: Respons
 });
 
 app.put('/api/admin/discounts/:id', requireAdmin, async (req: Request, res: Response) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid discount ID.' });
+    return;
+  }
   const b = req.body || {};
 
   if (isSupabaseConfigured()) {
@@ -1542,7 +1673,11 @@ app.put('/api/admin/discounts/:id', requireAdmin, async (req: Request, res: Resp
 });
 
 app.delete('/api/admin/discounts/:id', requireAdmin, async (req: Request, res: Response) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid discount ID.' });
+    return;
+  }
   if (isSupabaseConfigured()) {
     await sbDeleteDiscount(id);
     res.json({ discounts: await sbListDiscounts() });
@@ -1691,13 +1826,26 @@ app.get('/api/admin/export-zip', requireAdmin, async (_req: Request, res: Respon
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', 'attachment; filename="reel-and-relic-project.zip"');
     res.send(buffer);
-  } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'ZIP export failed.' });
+  } catch {
+    res.status(500).json({ error: 'ZIP export failed.' });
   }
 });
 
 app.all('/api/*', (_req: Request, res: Response) => {
   res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+// Safe Express error handler (handles Multer size errors & avoids leaking stack traces)
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  if (err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'LIMIT_FILE_SIZE') {
+    res.status(413).json({ error: 'Uploaded image must be 5 MB or smaller.' });
+    return;
+  }
+  if (err instanceof SyntaxError) {
+    res.status(400).json({ error: 'Malformed JSON request body.' });
+    return;
+  }
+  res.status(500).json({ error: 'Internal server error.' });
 });
 
 // ==================== SERVER STARTUP (VITE / PROD) ====================

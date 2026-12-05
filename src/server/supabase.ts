@@ -349,6 +349,12 @@ export async function sbUploadPosterImage(
   return data.publicUrl;
 }
 
+export function isSupabaseBootstrapClaimConfigured(): boolean {
+  const bootstrapEmail = String(process.env.ADMIN_BOOTSTRAP_EMAIL || '').trim().toLowerCase();
+  const bootstrapSecret = String(process.env.ADMIN_BOOTSTRAP_SECRET || '').trim();
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(bootstrapEmail) && bootstrapSecret.length >= 16;
+}
+
 export async function sbNeedsAdminClaim(): Promise<boolean> {
   const sb = getSupabaseAdmin();
   const { count, error } = await sb
@@ -377,12 +383,30 @@ export async function sbVerifyAdminJwt(
   return { userId: String(adminRow.user_id), email: String(adminRow.email) };
 }
 
-export async function sbClaimFirstAdmin(email: string, password: string): Promise<string> {
+function timingSafeSecretEqual(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(a).digest();
+  const hashB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+export async function sbClaimFirstAdmin(
+  email: string,
+  password: string,
+  bootstrapSecret: string
+): Promise<string> {
   const sb = getSupabaseAdmin();
   const cleanEmail = email.trim().toLowerCase();
-  const bootstrapEmail = String(process.env.ADMIN_BOOTSTRAP_EMAIL || '').trim().toLowerCase();
-  if (bootstrapEmail && bootstrapEmail !== cleanEmail) {
-    throw new Error('Email does not match ADMIN_BOOTSTRAP_EMAIL.');
+  const configuredEmail = String(process.env.ADMIN_BOOTSTRAP_EMAIL || '').trim().toLowerCase();
+  const configuredSecret = String(process.env.ADMIN_BOOTSTRAP_SECRET || '').trim();
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(configuredEmail) || configuredSecret.length < 16) {
+    throw new Error(
+      'Web administrator bootstrap is disabled. Set ADMIN_BOOTSTRAP_EMAIL and ADMIN_BOOTSTRAP_SECRET (16+ chars), or add the admin directly in Supabase SQL Editor.'
+    );
+  }
+
+  if (configuredEmail !== cleanEmail || !timingSafeSecretEqual(bootstrapSecret, configuredSecret)) {
+    throw new Error('Unauthorized administrator bootstrap credentials.');
   }
 
   const needsClaim = await sbNeedsAdminClaim();
@@ -405,7 +429,9 @@ export async function sbClaimFirstAdmin(email: string, password: string): Promis
     role: 'admin',
   });
   if (linkErr) {
-    throw new Error(linkErr.message);
+    // Roll back auth user so no unlinked account remains in auth.users
+    await sb.auth.admin.deleteUser(created.user.id).catch(() => undefined);
+    throw new Error('Administrator claim conflict or database error.');
   }
 
   const auth = getSupabaseAuthClient();
@@ -439,18 +465,7 @@ export async function sbLoginAdmin(email: string, password: string): Promise<str
     .maybeSingle();
 
   if (!adminRow) {
-    // Allow one-time link ONLY if admin_users is empty and ADMIN_BOOTSTRAP_EMAIL matches
-    const bootstrapEmail = String(process.env.ADMIN_BOOTSTRAP_EMAIL || '').trim().toLowerCase();
-    const emptyAdmins = await sbNeedsAdminClaim();
-    if (emptyAdmins && bootstrapEmail && bootstrapEmail === cleanEmail) {
-      await sb.from('admin_users').insert({
-        user_id: data.user.id,
-        email: cleanEmail,
-        role: 'admin',
-      });
-    } else {
-      throw new Error('This account is not authorized as a store administrator.');
-    }
+    throw new Error('This account is not authorized as a store administrator.');
   }
 
   return data.session.access_token;

@@ -68,7 +68,6 @@ function lightenHex(hex: string): string {
 
 export default function App() {
   const [route, setRoute] = useState<PageRoute>(() => {
-    if (window.location.hash === '#admin') return 'admin';
     if (window.location.hash === '#guide') return 'guide';
     return 'store';
   });
@@ -129,6 +128,9 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (window.location.hash === '#admin') {
+      history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
     fetchStorefront();
   }, [fetchStorefront]);
 
@@ -333,13 +335,6 @@ export default function App() {
                 </button>
               ))}
             </div>
-            <button
-              type="button"
-              onClick={() => navigateRoute('admin')}
-              className="hidden sm:inline opacity-80 hover:opacity-100 underline underline-offset-4 cursor-pointer whitespace-nowrap"
-            >
-              {t.nav.admin}
-            </button>
             <button
               type="button"
               onClick={() => setBannerDismissed(true)}

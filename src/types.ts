@@ -165,4 +165,5 @@ export interface AdminAuthStatus {
   usesEnvPassword: boolean;
   totpEnabled: boolean;
   persistenceMode?: 'supabase' | 'sqlite-preview';
+  bootstrapRequiresSecret?: boolean;
 }
