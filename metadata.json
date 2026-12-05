@@ -1,0 +1,6 @@
+{
+  "name": "Reel & Relic",
+  "description": "Independent creative art gallery & vintage cinema, music, literature, visual arts, and experimental print store.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

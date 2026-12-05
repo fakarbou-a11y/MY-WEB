@@ -1,0 +1,53 @@
+@import "tailwindcss";
+
+:root {
+  --rr-ivory: #F1E8D7;
+  --rr-ivory-soft: #F7F1E5;
+  --rr-burgundy: #722F35;
+  --rr-charcoal: #29251F;
+  --rr-ochre: #B88A55;
+  --rr-sage: #879078;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    background-color: var(--rr-ivory);
+    color: var(--rr-charcoal);
+    font-family: 'DM Sans', 'Noto Sans Arabic', system-ui, -apple-system, sans-serif;
+  }
+
+  body {
+    background-color: var(--rr-ivory);
+    color: var(--rr-charcoal);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3, h4, .font-editorial {
+    font-family: 'Cormorant Garamond', 'Noto Sans Arabic', Georgia, serif;
+  }
+}
+
+.paper-grain {
+  background-image: radial-gradient(rgba(41, 37, 31, 0.04) 1px, transparent 0);
+  background-size: 24px 24px;
+}
+
+.ticket-perforation {
+  background-image: radial-gradient(circle at 0 50%, var(--rr-ivory) 6px, transparent 6.5px),
+    radial-gradient(circle at 100% 50%, var(--rr-ivory) 6px, transparent 6.5px);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
